@@ -219,7 +219,8 @@ $("changePassForm").addEventListener("submit", async (e)=>{
 });
 
 /* ---------- Historian ---------- */
-function historianSettings(){ return loadJSON(LS.historian, {url:"", key:""}); }
+const HISTORIAN_PUBLIC_URL = "https://historian-production-f18cb34b.up.railway.app";
+function historianSettings(){ const s = loadJSON(LS.historian, {url:"", key:""}); if(!s.url) s.url = HISTORIAN_PUBLIC_URL; return s; }
 function loadHistorianSettings(){
   const s = historianSettings();
   $("histUrl").value = s.url || "";
