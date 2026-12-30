@@ -1,15 +1,21 @@
 # ClickHub (GitHub Pages version)
 
-ClickHub video platform-এর GitHub Pages frontend version। সবাই account ছাড়াই video দেখতে পারে; শুধু admin (উপরের man icon → admin ID + password) upload করতে পারে — title, description, category, tags, thumbnailসহ।
+ClickHub video platform-এর GitHub Pages version। সবাই account ছাড়াই video দেখতে পারে; শুধু admin (উপরের man icon → admin ID + password) upload করতে পারে — title, description, category, tags, thumbnailসহ।
 
-- **Full platform** (platform storageসহ, সবার জন্য সবসময় চলে): https://muse.ai/s/video-platform-xcxu7dam4fui8/XE1iqgpvB0tbiqBdZBul0rqwi1eRYEcACRaca_xSbDw
-- এই GitHub versionটা static frontend: admin login এই browserএর gate (password hash হয়ে localStorageএ থাকে, repoতে কোনো password/key নেই)।
-- Video file upload যায় **Historian Storage API** দিয়ে — admin নিজে base URL + API key বসায় (শুধু তার browserএ থাকে, repoতে কখনো না)। বড় file chunked upload হয়।
-- Local Historian server (phone, একই Wi-Fi) internetএর দর্শকদের জন্য চলবে না; public সবার জন্য deployed public Historian URL লাগবে।
-- Public catalog: `videos.json` (admin panel থেকে export করে এখানে বসালে সবাই দেখবে) + browserএ যোগ করা local video।
+## Free public storage = GitHub repo নিজেই
+- Admin একবার Settings থেকে GitHub fine-grained token connect করে (Contents read/write, শুধু এই repo; token শুধু তার browserএ থাকে, repoতে কখনো না)।
+- এরপর প্রতিটা upload সরাসরি এই repoতে commit হয় (`videos/<id>-<filename>` + `videos.json` catalog update), Pages rebuild হলেই (~১ মিনিট) সবাই github.io linkএ freeতে video দেখতে পারে। Thumbnailও repoতে যায় (`thumbs/<id>.jpg`)।
+- সীমা: একটা video সর্বোচ্চ **95MB** (GitHub Contents APIর সীমা)। বড় video compress করতে হবে অথবা YouTube/direct URL দিয়ে যোগ করতে হবে — YouTube linkও free public option, playerএর ভিতরেই চলে।
+- Delete/edit GitHub catalog আর repo fileএর সাথেও sync হয় (token connected থাকলে)।
+
+## Connect না থাকলে
+- Upload তখনও কাজ করে: video file websiteএর নিজের storageএ (browserএর IndexedDB) save হয়, সঙ্গে সঙ্গে এই deviceএ চলে, progressসহ। পরে GitHub connect করে My videos থেকে "Public করুন" চাপলেই সবার জন্য হয়ে যাবে।
+- Admin login এই browserএর gate (প্রথমবার নিজের ID/password set করতে হয়; password hash হয়ে localStorageএ থাকে, repoতে কোনো password/token নেই)।
+- Admin panelএ storage usage দেখা যায়; thumbnail না দিলে video থেকে নিজে তৈরি হয়; catalog export/import Settings থেকে করা যায়।
 
 ## Files
 - `index.html` — page
 - `styles.css` — design (mobile-first)
-- `app.js` — player, search/filter/sort, history, admin, Historian integration
+- `app.js` — player, search/filter/sort, history, admin, GitHub public storage + IndexedDB fallback
 - `videos.json` — public video catalog
+- `videos/`, `thumbs/` — admin upload করা video/thumbnail (GitHub connect থাকলে)

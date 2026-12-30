@@ -1,9 +1,13 @@
 "use strict";
+/* ClickHub — নিজের storage: video file browser-এর IndexedDB-তে থাকে,
+   catalog/history/admin localStorage-এ। কোনো বাইরের service লাগে না। */
 const $ = (id) => document.getElementById(id);
 const LS = { videos:"clickhub_videos", history:"clickhub_history", admin:"clickhub_admin",
-  session:"clickhub_admin_session", historian:"clickhub_historian" };
+  session:"clickhub_admin_session", github:"clickhub_github" };
+const GH_MAX_BYTES = 95 * 1024 * 1024; // GitHub Contents API practical limit
 const CATEGORIES = ["All","General","Music","Funny","Education","Islamic","Sports","News","Other"];
-let catalog = [], activeCategory = "All", currentVideo = null;
+let catalog = [], activeCategory = "All", currentVideo = null, editingId = null;
+const blobUrls = new Map(); // video id -> object URL
 
 function loadJSON(key, fallback){ try{ const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; }catch(e){ return fallback; } }
 function saveJSON(key, value){ localStorage.setItem(key, JSON.stringify(value)); }
@@ -16,6 +20,257 @@ async function sha256(text){
   return [...new Uint8Array(buf)].map(b=>b.toString(16).padStart(2,"0")).join("");
 }
 
+/* ---------- ClickHub storage (IndexedDB) ---------- */
+const DB_NAME = "clickhub-storage", DB_STORE = "videos";
+let dbPromise = null;
+function openDB(){
+  if(dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject)=>{
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = ()=>{ req.result.createObjectStore(DB_STORE, {keyPath:"id"}); };
+    req.onsuccess = ()=>resolve(req.result);
+    req.onerror = ()=>reject(req.error || new Error("Storage খোলা যাচ্ছে না"));
+  });
+  return dbPromise;
+}
+function idbTx(mode, run){
+  return openDB().then(db => new Promise((resolve, reject)=>{
+    const tx = db.transaction(DB_STORE, mode);
+    const req = run(tx.objectStore(DB_STORE));
+    tx.oncomplete = ()=>resolve(req ? req.result : undefined);
+    tx.onerror = ()=>reject(tx.error || new Error("Storage error"));
+    tx.onabort = ()=>reject(tx.error || new Error("Storage error"));
+  }));
+}
+const storePut = (record) => idbTx("readwrite", s => s.put(record));
+const storeGet = (id) => idbTx("readonly", s => s.get(id));
+const storeDelete = (id) => idbTx("readwrite", s => s.delete(id));
+const storeAll = () => idbTx("readonly", s => s.getAll());
+
+async function saveVideoFile(id, file, onProgress){
+  /* টুকরো টুকরো পড়ে progress দেখিয়ে storage-এ রাখা হয় */
+  const CHUNK = 8 * 1024 * 1024, parts = [];
+  for(let off = 0; off < file.size; off += CHUNK){
+    parts.push(await file.slice(off, Math.min(file.size, off + CHUNK)).arrayBuffer());
+    onProgress(Math.min(90, Math.round(((off + CHUNK) / file.size) * 90)),
+      "Storageএ save হচ্ছে… " + fmtSize(Math.min(file.size, off + CHUNK)) + " / " + fmtSize(file.size));
+  }
+  const blob = new Blob(parts, {type: file.type || "video/mp4"});
+  try{
+    await storePut({id, blob, name:file.name, type:blob.type, size:file.size, addedAt:Date.now()});
+  }catch(err){
+    if(err && (err.name === "QuotaExceededError" || /quota/i.test(err.message || "")))
+      throw new Error("এই deviceএর storage ভরে গেছে। পুরোনো video delete করে জায়গা খালি করুন, তারপর আবার upload করুন।");
+    throw err;
+  }
+  if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
+  onProgress(100, "Upload শেষ ✓");
+}
+async function videoSrc(v){
+  /* এই deviceএ file থাকলে সঙ্গে সঙ্গে সেটাই চলবে (Pages rebuildএর অপেক্ষা ছাড়া) */
+  if(blobUrls.has(v.id)) return blobUrls.get(v.id);
+  try{
+    const rec = await storeGet(v.id);
+    if(rec && rec.blob){
+      const url = URL.createObjectURL(rec.blob);
+      blobUrls.set(v.id, url);
+      return url;
+    }
+  }catch(e){}
+  return v.src || "";
+}
+function youtubeId(url){
+  const m = String(url || "").match(/(?:youtube\.com\/(?:watch\?[^#]*v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{6,})/);
+  return m ? m[1] : "";
+}
+async function refreshStorageUsage(){
+  const el = $("storageText"); if(!el) return;
+  let stored = [], total = 0;
+  try{ stored = await storeAll(); total = stored.reduce((sum,r)=>sum+(r.size||0),0); }catch(e){}
+  let text = stored.length + "টা video • মোট " + fmtSize(total);
+  let pct = 0;
+  try{
+    if(navigator.storage && navigator.storage.estimate){
+      const est = await navigator.storage.estimate();
+      if(est.quota){
+        text += " • browser storage ব্যবহার " + fmtSize(est.usage||0) + " / " + fmtSize(est.quota);
+        pct = Math.min(100, Math.round(((est.usage||0) / est.quota) * 100));
+      }
+    }
+  }catch(e){}
+  el.textContent = text + (githubConnected() ? " • 🌐 GitHub connected (public)" : " • GitHub connect করা নেই");
+  $("storageBar").style.width = pct + "%";
+}
+
+/* ---------- GitHub free public storage (repo = storage) ---------- */
+function githubSettings(){
+  return loadJSON(LS.github, {token:"", owner:"mdtamimhasan4375-prog", repo:"clickhub", branch:"main"});
+}
+function githubConnected(){ const s = githubSettings(); return !!(s.token && s.owner && s.repo); }
+async function ghApi(path, options = {}){
+  const s = githubSettings();
+  const headers = Object.assign({
+    "Authorization": "Bearer " + s.token,
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28"
+  }, options.headers || {});
+  let res;
+  try{ res = await fetch("https://api.github.com" + path, Object.assign({}, options, {headers})); }
+  catch(e){ throw new Error("GitHubএ পৌঁছানো যাচ্ছে না — internet connection check করুন।"); }
+  let data = null; try{ data = await res.json(); }catch(e){}
+  if(!res.ok){
+    const err = new Error(
+      res.status === 401 ? "GitHub tokenটা কাজ করছে না — নতুন token বানিয়ে আবার connect করুন।" :
+      res.status === 403 ? "Tokenএর permission নেই — Contents: Read and write দিয়ে token বানান।" :
+      res.status === 404 ? "Repo পাওয়া যাচ্ছে না — username/repository নাম আর tokenএর repository access check করুন।" :
+      res.status === 409 ? "Catalog বদলে গেছে, আবার চেষ্টা হচ্ছে…" :
+      res.status === 422 ? "GitHub fileটা নেয়নি — fileটা হয়তো বেশি বড়, ছোট করে আবার চেষ্টা করুন।" :
+      "GitHub error: " + res.status + (data && data.message ? " (" + data.message + ")" : ""));
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+function ghRepoPath(suffix){
+  const s = githubSettings();
+  return "/repos/" + encodeURIComponent(s.owner) + "/" + encodeURIComponent(s.repo) + suffix;
+}
+function bufferToBase64(buffer, onProgress){
+  const bytes = new Uint8Array(buffer), CHUNK = 0x8000;
+  let binary = "";
+  for(let i = 0; i < bytes.length; i += CHUNK){
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    if(onProgress) onProgress(Math.round(((i + CHUNK) / bytes.length) * 100));
+  }
+  return btoa(binary);
+}
+function base64ToText(b64){
+  const binary = atob(String(b64 || "").replace(/\s/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for(let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+function textToBase64(text){
+  const bytes = new TextEncoder().encode(text);
+  return bufferToBase64(bytes.buffer);
+}
+async function ghGetFile(path){
+  try{
+    const data = await ghApi(ghRepoPath("/contents/" + path.split("/").map(encodeURIComponent).join("/")));
+    return {sha: data.sha, text: base64ToText(data.content)};
+  }catch(err){
+    if(err.status === 404) return null;
+    throw err;
+  }
+}
+async function ghPutFile(path, base64, message, sha){
+  const s = githubSettings();
+  const body = {message, content: base64, branch: s.branch || "main"};
+  if(sha) body.sha = sha;
+  return ghApi(ghRepoPath("/contents/" + path.split("/").map(encodeURIComponent).join("/")), {
+    method: "PUT",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)
+  });
+}
+function publicEntry(v){
+  const out = {id:v.id, title:v.title, description:v.description||"", category:v.category||"General",
+    tags:v.tags||[], thumbnail:v.thumbnail||"", createdAt:v.createdAt, views:v.views||0,
+    storage:v.storage, src:v.src||""};
+  if(v.repoPath) out.repoPath = v.repoPath;
+  if(v.size) out.size = v.size;
+  return out;
+}
+async function ghUpdateCatalog(mutator){
+  for(let attempt = 0; attempt < 2; attempt++){
+    const current = await ghGetFile("videos.json");
+    let videos = [];
+    if(current && current.text){
+      try{ const parsed = JSON.parse(current.text); videos = Array.isArray(parsed) ? parsed : (parsed.videos || []); }catch(e){}
+    }
+    videos = mutator(videos.slice());
+    try{
+      await ghPutFile("videos.json",
+        textToBase64(JSON.stringify({videos}, null, 2)),
+        "Update ClickHub catalog", current ? current.sha : undefined);
+      return videos;
+    }catch(err){
+      if(err.status === 409 && attempt === 0) continue; // অন্য কেউ বদলেছে — fresh sha নিয়ে আবার
+      throw err;
+    }
+  }
+}
+function safeFileName(name){
+  return String(name || "video.mp4").replace(/[^\w.\-]+/g, "-").replace(/^-+|-+$/g, "") || "video.mp4";
+}
+async function publishToGitHub(entry, fileBlob, fileName, onProgress){
+  if(fileBlob.size > GH_MAX_BYTES)
+    throw new Error("Videoটা " + fmtSize(fileBlob.size) + " — GitHubএ সর্বোচ্চ 95MB পর্যন্ত upload হয়। Videoটা compress করে ছোট করুন, অথবা YouTube link দিয়ে যোগ করুন।");
+  const repoPath = "videos/" + entry.id + "-" + safeFileName(fileName);
+  onProgress(15, "GitHubএ upload হচ্ছে… (" + fmtSize(fileBlob.size) + ")");
+  const buffer = await fileBlob.arrayBuffer();
+  const base64 = bufferToBase64(buffer, pct =>
+    onProgress(15 + Math.round(pct * 0.5), "GitHubএ upload হচ্ছে…"));
+  await ghPutFile(repoPath, base64, "Add video: " + entry.title);
+  entry.storage = "github"; entry.repoPath = repoPath; entry.src = repoPath;
+  if(entry.thumbnail && entry.thumbnail.startsWith("data:")){
+    try{
+      onProgress(78, "Thumbnail upload হচ্ছে…");
+      const thumbPath = "thumbs/" + entry.id + ".jpg";
+      await ghPutFile(thumbPath, entry.thumbnail.split(",")[1] || "", "Add thumbnail: " + entry.title);
+      entry.thumbnail = thumbPath;
+    }catch(e){ entry.thumbnail = ""; }
+  }
+  onProgress(88, "Catalog update হচ্ছে…");
+  await ghUpdateCatalog(videos => [publicEntry(entry), ...videos.filter(v => v.id !== entry.id)]);
+  onProgress(100, "Public হয়ে গেছে ✓ Website update হতে ~১ মিনিট লাগতে পারে।");
+  return entry;
+}
+async function ghDeleteVideo(entry){
+  if(entry.repoPath){
+    const current = await ghGetFile(entry.repoPath);
+    if(current){
+      const s = githubSettings();
+      await ghApi(ghRepoPath("/contents/" + entry.repoPath.split("/").map(encodeURIComponent).join("/")), {
+        method: "DELETE",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({message: "Delete video: " + entry.title, sha: current.sha, branch: s.branch || "main"})
+      });
+    }
+  }
+  await ghUpdateCatalog(videos => videos.filter(v => v.id !== entry.id));
+}
+function loadGitHubSettings(){
+  const s = githubSettings();
+  $("ghToken").value = s.token || "";
+  $("ghOwner").value = s.owner || "";
+  $("ghRepo").value = s.repo || "";
+  const msg = $("ghMsg");
+  if(githubConnected()){ msg.className = "msg ok"; msg.textContent = "✓ GitHub connected — upload সরাসরি public হবে।"; }
+}
+function saveGitHubSettings(){
+  saveJSON(LS.github, {
+    token: $("ghToken").value.trim(),
+    owner: $("ghOwner").value.trim() || "mdtamimhasan4375-prog",
+    repo: $("ghRepo").value.trim() || "clickhub",
+    branch: "main"
+  });
+}
+async function testGitHub(){
+  saveGitHubSettings();
+  const msg = $("ghMsg"); msg.className = "msg"; msg.textContent = "Test হচ্ছে…";
+  if(!githubConnected()){ msg.className="msg err"; msg.textContent="আগে tokenটা বসান।"; return false; }
+  try{
+    const repo = await ghApi(ghRepoPath(""));
+    if(repo.permissions && repo.permissions.push === false)
+      throw new Error("এই token দিয়ে repoতে লেখা যাবে না — Contents: Read and write permission দিন।");
+    msg.className = "msg ok";
+    msg.textContent = "✓ Connected! এখন upload করলেই video সবার জন্য public হয়ে যাবে।";
+    refreshStorageUsage();
+    return true;
+  }catch(err){ msg.className = "msg err"; msg.textContent = "✗ " + err.message; return false; }
+}
+
 /* ---------- Catalog ---------- */
 async function loadCatalog(){
   let remote = [];
@@ -26,16 +281,23 @@ async function loadCatalog(){
   const local = loadJSON(LS.videos, []);
   const seen = new Set(); catalog = [];
   for(const v of [...local, ...remote]){
-    if(!v || !v.src || seen.has(v.id)) continue;
+    if(!v || seen.has(v.id)) continue;
+    if(v.storage !== "device" && !v.src) continue;
     seen.add(v.id); catalog.push(v);
   }
   renderChips(); renderGrid(); renderContinue(); renderMyVideos();
-  const params = new URLSearchParams(location.search);
-  const vid = params.get("v");
+  const vid = new URLSearchParams(location.search).get("v");
   if(vid){ const v = catalog.find(x=>x.id===vid); if(v) openPlayer(v); }
 }
 function localVideos(){ return loadJSON(LS.videos, []); }
 function addLocalVideo(v){ const list = localVideos(); list.unshift(v); saveJSON(LS.videos, list); }
+function updateLocalVideo(id, patch){
+  const list = localVideos();
+  const v = list.find(x=>x.id===id);
+  if(v){ Object.assign(v, patch); saveJSON(LS.videos, list); }
+  const c = catalog.find(x=>x.id===id);
+  if(c) Object.assign(c, patch);
+}
 function removeLocalVideo(id){ saveJSON(LS.videos, localVideos().filter(v=>v.id!==id)); }
 
 function visibleVideos(){
@@ -93,19 +355,27 @@ function renderContinue(){
 }
 
 /* ---------- Player ---------- */
-function openPlayer(v){
+async function openPlayer(v){
   currentVideo = v;
   const video = $("playerVideo");
-  video.src = v.src;
   $("playerTitle").textContent = v.title;
   $("playerDesc").textContent = v.description || "";
   $("playerMeta").textContent = [v.category||"General", fmtDate(v.createdAt),
+    v.views ? v.views + " views" : "",
     (v.tags||[]).map(t=>"#"+t).join(" ")].filter(Boolean).join(" • ");
+  if(v.thumbnail) video.poster = v.thumbnail; else video.removeAttribute("poster");
   $("playerModal").hidden = false;
   document.body.style.overflow = "hidden";
+  const yt = v.storage === "youtube" ? youtubeId(v.src) : "";
+  $("playerFrame").hidden = !yt;
+  video.hidden = !!yt;
+  if(yt) $("playerFrame").src = "https://www.youtube-nocookie.com/embed/" + yt + "?autoplay=1&rel=0";
+  const src = yt ? "" : await videoSrc(v);
+  if(currentVideo !== v) return;
+  if(!src){ toast("এই videoটা এই deviceএর storageএ পাওয়া যাচ্ছে না"); }
+  video.src = src;
   v.views = (v.views||0) + 1;
-  const local = localVideos(); const lv = local.find(x=>x.id===v.id);
-  if(lv){ lv.views = v.views; saveJSON(LS.videos, local); }
+  updateLocalVideo(v.id, {views: v.views});
   const prev = loadJSON(LS.history, []).find(h=>h.id===v.id);
   const saved = prev ? {position: prev.position || 0} : null;
   let history = loadJSON(LS.history, []).filter(h=>h.id!==v.id);
@@ -115,7 +385,7 @@ function openPlayer(v){
     video.removeEventListener("loadedmetadata", resume);
     if(saved && saved.position > 5 && saved.position < video.duration - 10) video.currentTime = saved.position;
   });
-  video.play().catch(()=>{});
+  if(src) video.play().catch(()=>{});
   const related = catalog.filter(x=>x.id!==v.id).slice(0,10);
   $("relatedRow").innerHTML = related.length ? related.map(cardHTML).join("") : "<p class='note'>আর কোনো video নেই।</p>";
   bindCards($("relatedRow"));
@@ -129,6 +399,7 @@ function closePlayer(){
     if(h){ h.position = Math.floor(video.currentTime); saveJSON(LS.history, history); }
   }
   video.pause(); video.removeAttribute("src"); video.load();
+  $("playerFrame").removeAttribute("src"); $("playerFrame").hidden = true; video.hidden = false;
   $("playerModal").hidden = true;
   document.body.style.overflow = "";
   currentVideo = null;
@@ -147,7 +418,9 @@ $("searchInput").addEventListener("input", renderGrid);
 $("sortSelect").addEventListener("change", renderGrid);
 $("clearHistoryBtn").addEventListener("click", ()=>{ localStorage.removeItem(LS.history); renderContinue(); toast("History মুছে গেছে"); });
 $("logoHome").addEventListener("click", e=>{ e.preventDefault(); activeCategory="All"; $("searchInput").value=""; renderChips(); renderGrid(); window.scrollTo({top:0,behavior:"smooth"}); });
-document.addEventListener("keydown", e=>{ if(e.key==="Escape"){ closePlayer(); $("loginModal").hidden=true; } });
+document.addEventListener("keydown", e=>{
+  if(e.key==="Escape"){ closePlayer(); $("loginModal").hidden=true; $("editModal").hidden=true; }
+});
 
 /* ---------- Admin auth (frontend gate, hashed in localStorage) ---------- */
 function adminRecord(){ return loadJSON(LS.admin, null); }
@@ -156,11 +429,15 @@ function refreshAdminUI(){
   const logged = isLoggedIn();
   $("adminPanel").hidden = !logged;
   $("adminDot").hidden = !logged;
-  if(logged){ renderMyVideos(); loadHistorianSettings(); }
+  if(logged){
+    renderMyVideos(); refreshStorageUsage(); loadGitHubSettings();
+    const rec = adminRecord(); if(rec) $("newAdminId").value = rec.id;
+  }
 }
 $("adminIconBtn").addEventListener("click", ()=>{
   if(isLoggedIn()){
     $("adminPanel").hidden = false;
+    refreshStorageUsage();
     $("adminPanel").scrollIntoView({behavior:"smooth"});
     return;
   }
@@ -203,9 +480,10 @@ $("logoutBtn").addEventListener("click", ()=>{
 document.querySelectorAll(".tab").forEach(tab=>{
   tab.addEventListener("click", ()=>{
     document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active", t===tab));
-    ["upload","historian","myvideos","settings"].forEach(name=>{
+    ["upload","myvideos","settings"].forEach(name=>{
       $("tab-"+name).hidden = name !== tab.dataset.tab;
     });
+    if(tab.dataset.tab === "myvideos") renderMyVideos();
   });
 });
 $("changePassForm").addEventListener("submit", async (e)=>{
@@ -218,109 +496,21 @@ $("changePassForm").addEventListener("submit", async (e)=>{
   $("newAdminPass").value = "";
 });
 
-/* ---------- Historian ---------- */
-const HISTORIAN_PUBLIC_URL = "https://historian-production-f18cb34b.up.railway.app";
-function historianSettings(){ const s = loadJSON(LS.historian, {url:"", key:""}); if(!s.url) s.url = HISTORIAN_PUBLIC_URL; return s; }
-function loadHistorianSettings(){
-  const s = historianSettings();
-  $("histUrl").value = s.url || "";
-  $("histKey").value = s.key || "";
-  const rec = adminRecord(); if(rec) $("newAdminId").value = rec.id;
-}
-function histBase(){ return (historianSettings().url || "").replace(/\/+$/,""); }
-async function histFetch(path, options = {}){
-  const s = historianSettings();
-  if(!s.url) throw new Error("আগে Historian base URL বসান।");
-  const headers = Object.assign({}, options.headers || {});
-  if(s.key) headers["X-API-Key"] = s.key;
-  let res;
-  try{ res = await fetch(histBase() + path, Object.assign({}, options, {headers})); }
-  catch(e){
-    throw new Error("Historian serverএ পৌঁছানো যাচ্ছে না। Phone চালু আছে তো? Historian appএ local server ▶ চালু করে একই Wi-Fiতে আছেন তো? Public সবার জন্য deployed public Historian URL লাগবে।");
-  }
-  let data = null; try{ data = await res.json(); }catch(e){}
-  if(!res.ok) throw new Error((data && data.error) || ("Historian error: " + res.status));
-  return data;
-}
-$("historianForm").addEventListener("submit", (e)=>{
+/* ---------- GitHub connect form ---------- */
+$("githubForm").addEventListener("submit", async (e)=>{
   e.preventDefault();
-  saveJSON(LS.historian, { url: $("histUrl").value.trim(), key: $("histKey").value.trim() });
-  const msg = $("histMsg"); msg.className="msg ok";
-  msg.textContent = "Save হয়ে গেছে ✓ (শুধু এই browserএ, GitHub repoতে না)";
+  await testGitHub();
+  renderMyVideos();
 });
-$("histClearBtn").addEventListener("click", ()=>{
-  saveJSON(LS.historian, {url: $("histUrl").value.trim(), key:""});
-  $("histKey").value = "";
-  const msg = $("histMsg"); msg.className="msg ok"; msg.textContent="API key মুছে গেছে।";
+$("ghTestBtn").addEventListener("click", testGitHub);
+$("ghDisconnectBtn").addEventListener("click", ()=>{
+  const s = githubSettings();
+  saveJSON(LS.github, {token:"", owner:s.owner, repo:s.repo, branch:"main"});
+  $("ghToken").value = "";
+  const msg = $("ghMsg"); msg.className = "msg ok";
+  msg.textContent = "Disconnect হয়ে গেছে — এখন upload শুধু এই deviceএ থাকবে।";
+  renderMyVideos(); refreshStorageUsage();
 });
-$("histTestBtn").addEventListener("click", async ()=>{
-  saveJSON(LS.historian, { url: $("histUrl").value.trim(), key: $("histKey").value.trim() });
-  const msg = $("histMsg"); msg.className="msg"; msg.textContent="Test হচ্ছে…";
-  try{
-    await histFetch("/health");
-    msg.className="msg ok"; msg.textContent="✓ Historian connected! Server ready আছে।";
-  }catch(err){ msg.className="msg err"; msg.textContent = "✗ " + err.message; }
-});
-$("histListBtn").addEventListener("click", async ()=>{
-  const box = $("histFiles"); box.innerHTML = "<p class='note'>Loading…</p>";
-  try{
-    const q = encodeURIComponent($("histSearch").value.trim());
-    const data = await histFetch("/api/files?q=" + q + "&limit=100");
-    const files = data.files || data || [];
-    if(!files.length){ box.innerHTML = "<p class='note'>কোনো file পাওয়া যায়নি।</p>"; return; }
-    box.innerHTML = files.map(f=>`
-      <div class="fileitem">
-        <div><strong>${esc(f.name)}</strong><small>${fmtSize(f.size)} • ${esc(f.mime||"")}</small></div>
-        <button class="btn" type="button" data-import="${esc(f.id)}">Video হিসেবে যোগ করুন</button>
-      </div>`).join("");
-    box.querySelectorAll("[data-import]").forEach(btn=>{
-      btn.addEventListener("click", ()=>{
-        const f = files.find(x=>x.id===btn.dataset.import);
-        if(!f) return;
-        const src = f.public_url
-          ? (f.public_url.startsWith("http") ? f.public_url : histBase() + f.public_url)
-          : histBase() + "/api/files/" + f.id + "/download";
-        const title = f.name.replace(/\.[^.]+$/,"").replace(/[-_]+/g," ");
-        addLocalVideo({ id:"h_"+f.id, title, description:"", category:"General", tags:[],
-          src, historianId:f.id, size:f.size, createdAt:Date.now(), views:0 });
-        loadCatalog(); toast("Video যোগ হয়ে গেছে ✓");
-      });
-    });
-  }catch(err){ box.innerHTML = "<p class='msg err'>✗ " + esc(err.message) + "</p>"; }
-});
-
-async function historianUpload(file, onProgress){
-  const CHUNK = 47185920; // 45 MiB
-  if(file.size <= CHUNK){
-    onProgress(10, "Historianএ upload হচ্ছে…");
-    const form = new FormData(); form.append("file", file);
-    const data = await histFetch("/api/files", {method:"POST", body:form});
-    onProgress(100, "Upload শেষ ✓");
-    return data;
-  }
-  const init = await histFetch("/api/uploads/init", {
-    method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({name:file.name, size:file.size, mime:file.type||"video/mp4", chunk_size:CHUNK})
-  });
-  const total = init.chunk_count;
-  const received = new Set(init.received || []);
-  for(let n=0; n<total; n++){
-    if(received.has(n)) continue;
-    const blob = file.slice(n*CHUNK, Math.min(file.size,(n+1)*CHUNK));
-    let lastErr = null;
-    for(let attempt=0; attempt<3; attempt++){
-      try{
-        await histFetch(`/api/uploads/${init.upload_id}/chunk/${n}`, {method:"PUT", body:blob});
-        lastErr = null; break;
-      }catch(err){ lastErr = err; }
-    }
-    if(lastErr) throw lastErr;
-    onProgress(Math.round(((n+1)/total)*95), `Chunk ${n+1}/${total} upload হয়েছে…`);
-  }
-  const data = await histFetch(`/api/uploads/${init.upload_id}/complete`, {method:"POST"});
-  onProgress(100, "Upload শেষ ✓");
-  return data;
-}
 
 /* ---------- Upload form ---------- */
 let thumbDataUrl = "";
@@ -338,6 +528,29 @@ $("upFile").addEventListener("change", ()=>{
   if(f && !$("upTitle").value.trim())
     $("upTitle").value = f.name.replace(/\.[^.]+$/,"").replace(/[-_]+/g," ");
 });
+function captureThumbnail(file){
+  return new Promise(resolve=>{
+    const url = URL.createObjectURL(file);
+    const video = document.createElement("video");
+    video.muted = true; video.playsInline = true; video.preload = "metadata"; video.src = url;
+    const done = (value)=>{ URL.revokeObjectURL(url); resolve(value); };
+    const timer = setTimeout(()=>done(""), 6000);
+    video.addEventListener("loadeddata", ()=>{
+      try{ video.currentTime = Math.min(1, (video.duration || 2) / 2); }catch(e){}
+    });
+    video.addEventListener("seeked", ()=>{
+      clearTimeout(timer);
+      try{
+        const canvas = document.createElement("canvas");
+        canvas.width = 480;
+        canvas.height = Math.max(1, Math.round(480 * video.videoHeight / video.videoWidth));
+        canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+        done(canvas.toDataURL("image/jpeg", 0.72));
+      }catch(e){ done(""); }
+    });
+    video.addEventListener("error", ()=>{ clearTimeout(timer); done(""); });
+  });
+}
 $("uploadForm").addEventListener("submit", async (e)=>{
   e.preventDefault();
   const msg = $("uploadMsg"); msg.className = "msg";
@@ -346,80 +559,175 @@ $("uploadForm").addEventListener("submit", async (e)=>{
   const url = $("upUrl").value.trim();
   if(!title){ msg.className="msg err"; msg.textContent="Title লিখুন।"; return; }
   if(!file && !url){ msg.className="msg err"; msg.textContent="Video file select করুন অথবা direct video URL দিন।"; return; }
-  const base = {
+  const entry = {
     id: "v_" + Date.now().toString(36),
     title, description: $("upDesc").value.trim(),
     category: $("upCategory").value,
     tags: $("upTags").value.split(",").map(t=>t.trim()).filter(Boolean),
     thumbnail: thumbDataUrl || "", createdAt: Date.now(), views: 0
   };
+  $("uploadSubmit").disabled = true;
+  const progress = (pct, text)=>{
+    $("uploadProgressWrap").hidden = false;
+    $("uploadProgressBar").style.width = pct + "%";
+    $("uploadProgressText").textContent = text;
+  };
   try{
+    let publicDone = false, note = "";
     if(file){
-      const s = historianSettings();
-      if(!s.url || !s.key){
-        msg.className="msg err";
-        msg.textContent="File uploadএর জন্য আগে Historian tabএ base URL + API key বসিয়ে test করুন। অথবা full ClickHub platformএ upload করুন — ওখানে platform storageএ সবার জন্য চলবে।";
-        return;
+      if(!entry.thumbnail) entry.thumbnail = await captureThumbnail(file);
+      entry.size = file.size;
+      /* আগে এই deviceএ save — সঙ্গে সঙ্গে চলবে, public হোক বা না হোক */
+      await saveVideoFile(entry.id, file, progress);
+      entry.storage = "device"; entry.src = "";
+      if(githubConnected() && file.size <= GH_MAX_BYTES){
+        await publishToGitHub(entry, file, file.name, progress);
+        publicDone = true;
+      }else if(githubConnected()){
+        note = "Videoটা " + fmtSize(file.size) + " — GitHubএ সর্বোচ্চ 95MB হয়, তাই এটা শুধু এই deviceএ আছে। Compress করে ছোট করুন অথবা YouTube link দিয়ে সবার জন্য দিন।";
+      }else{
+        note = "এটা এখন শুধু এই deviceএ আছে। সবার জন্য public করতে Settings থেকে একবার GitHub connect করুন, তারপর My videos থেকে Public করুন।";
       }
-      $("uploadProgressWrap").hidden = false;
-      const data = await historianUpload(file, (pct, text)=>{
-        $("uploadProgressBar").style.width = pct + "%";
-        $("uploadProgressText").textContent = text;
-      });
-      base.src = data.public_url
-        ? (data.public_url.startsWith("http") ? data.public_url : histBase() + data.public_url)
-        : histBase() + (data.download_url || ("/api/files/" + data.id + "/download"));
-      base.historianId = data.id; base.size = data.size;
     }else{
-      base.src = url;
+      const yt = youtubeId(url);
+      entry.storage = yt ? "youtube" : "url"; entry.src = url;
+      if(yt && !entry.thumbnail)
+        entry.thumbnail = "https://i.ytimg.com/vi/" + yt + "/hqdefault.jpg";
+      publicDone = true;
+      if(githubConnected()){
+        progress(60, "Catalog update হচ্ছে…");
+        await ghUpdateCatalog(videos => [publicEntry(entry), ...videos.filter(v => v.id !== entry.id)]);
+        progress(100, "Public হয়ে গেছে ✓ Website update হতে ~১ মিনিট লাগতে পারে।");
+      }
     }
-    addLocalVideo(base);
+    addLocalVideo(entry);
     msg.className="msg ok";
-    msg.textContent="✓ Video যোগ হয়ে গেছে! এখন সবাই দেখতে পারবে" +
-      (base.historianId ? " (Historian link চললে)।" : "।");
+    msg.textContent = publicDone
+      ? "✓ Video public হয়ে গেছে! সবাই দেখতে পারবে — website update হতে ~১ মিনিট লাগতে পারে, এই deviceএ এখনই চলবে।"
+      : "✓ Video upload হয়ে গেছে, এই deviceএ এখনই চলবে। " + note;
     e.target.reset(); thumbDataUrl=""; $("thumbPreview").hidden=true;
     $("uploadProgressWrap").hidden = true;
-    loadCatalog();
+    await loadCatalog(); refreshStorageUsage();
+    $("gridTitle").scrollIntoView({behavior:"smooth"});
   }catch(err){
+    /* Public publish fail হলেও videoটা এই deviceএ থেকে যাবে — My videos থেকে আবার Public করা যাবে */
+    if(file && !localVideos().some(v=>v.id===entry.id)){
+      entry.storage = "device"; entry.src = ""; delete entry.repoPath;
+      addLocalVideo(entry); loadCatalog();
+    }
     $("uploadProgressWrap").hidden = true;
-    msg.className="msg err"; msg.textContent="✗ " + err.message;
+    msg.className="msg err";
+    msg.textContent="✗ Public হয়নি: " + (err.message || "আবার চেষ্টা করুন।") +
+      (file ? " Videoটা এই deviceএ save আছে, My videos থেকে আবার Public করুন।" : "");
+  }finally{
+    $("uploadSubmit").disabled = false;
   }
 });
 
-/* ---------- My videos / export ---------- */
+/* ---------- My videos: play / edit / delete ---------- */
 function renderMyVideos(){
   const box = $("myVideoList"); if(!box) return;
   const list = localVideos();
-  if(!list.length){ box.innerHTML = "<p class='note'>এই browser থেকে এখনো কোনো video যোগ হয়নি।</p>"; return; }
+  if(!list.length){ box.innerHTML = "<p class='note'>এই device থেকে এখনো কোনো video upload হয়নি। Upload tab থেকে প্রথম videoটা দিন।</p>"; return; }
   box.innerHTML = list.map(v=>`
     <div class="myitem">
       <div><strong>${esc(v.title)}</strong>
-      <small>${esc(v.category||"General")} • ${fmtDate(v.createdAt)}${v.size?" • "+fmtSize(v.size):""}${v.historianId?" • Historian":""}</small></div>
+      <small>${esc(v.category||"General")} • ${fmtDate(v.createdAt)}${v.size?" • "+fmtSize(v.size):""} • ${v.storage==="device"?"শুধু এই deviceএ":v.storage==="github"?"🌐 Public (GitHub)":v.storage==="youtube"?"🌐 Public (YouTube)":"🌐 Public (URL)"}${v.views?" • "+v.views+" views":""}</small></div>
       <span class="btnrow">
         <button class="btn" type="button" data-play="${esc(v.id)}">▶ দেখুন</button>
+        ${v.storage==="device" && githubConnected() ? `<button class="btn primary" type="button" data-publish="${esc(v.id)}">🌐 Public করুন</button>` : ""}
+        <button class="btn" type="button" data-edit="${esc(v.id)}">✏ Edit</button>
         <button class="btn ghost" type="button" data-del="${esc(v.id)}">Delete</button>
       </span>
     </div>`).join("");
   box.querySelectorAll("[data-play]").forEach(b=>b.addEventListener("click",()=>{
     const v = catalog.find(x=>x.id===b.dataset.play); if(v) openPlayer(v);
   }));
+  box.querySelectorAll("[data-edit]").forEach(b=>b.addEventListener("click",()=>{
+    const v = localVideos().find(x=>x.id===b.dataset.edit); if(!v) return;
+    editingId = v.id;
+    $("editTitle").value = v.title || "";
+    $("editDesc").value = v.description || "";
+    $("editCategory").value = v.category || "General";
+    $("editTags").value = (v.tags || []).join(", ");
+    $("editMsg").textContent = "";
+    $("editModal").hidden = false;
+  }));
+  box.querySelectorAll("[data-publish]").forEach(b=>b.addEventListener("click", async ()=>{
+    const v = localVideos().find(x=>x.id===b.dataset.publish); if(!v) return;
+    b.disabled = true; b.textContent = "Public হচ্ছে…";
+    try{
+      const rec = await storeGet(v.id);
+      if(!rec || !rec.blob) throw new Error("এই deviceএর storageএ videoটা পাওয়া যাচ্ছে না।");
+      const entry = Object.assign({}, v);
+      await publishToGitHub(entry, rec.blob, rec.name || (v.title + ".mp4"), ()=>{});
+      updateLocalVideo(v.id, entry);
+      await loadCatalog(); toast("🌐 Public হয়ে গেছে ✓ Website update হতে ~১ মিনিট লাগতে পারে।");
+    }catch(err){ toast("✗ " + err.message); b.disabled = false; b.textContent = "🌐 Public করুন"; }
+  }));
   box.querySelectorAll("[data-del]").forEach(b=>b.addEventListener("click", async ()=>{
     const v = localVideos().find(x=>x.id===b.dataset.del);
-    if(!confirm("এই videoটা delete করবেন?")) return;
-    if(v && v.historianId && historianSettings().url){
-      try{ await histFetch("/api/files/" + v.historianId, {method:"DELETE"}); }
-      catch(err){ toast("Historian থেকে delete হয়নি: " + err.message); }
+    if(!confirm("এই videoটা delete করবেন? Storage থেকেও মুছে যাবে।")) return;
+    if(v && (v.storage === "github" || v.storage === "youtube" || v.storage === "url") && githubConnected()){
+      try{ await ghDeleteVideo(v); }
+      catch(err){ toast("GitHub থেকে delete হয়নি: " + err.message); return; }
     }
+    await storeDelete(b.dataset.del).catch(()=>{});
+    if(blobUrls.has(b.dataset.del)){ URL.revokeObjectURL(blobUrls.get(b.dataset.del)); blobUrls.delete(b.dataset.del); }
     removeLocalVideo(b.dataset.del);
-    loadCatalog(); toast("Video delete হয়ে গেছে");
+    await loadCatalog(); refreshStorageUsage(); toast("Video delete হয়ে গেছে");
   }));
 }
+$("editClose").addEventListener("click", ()=>{ $("editModal").hidden = true; });
+$("editForm").addEventListener("submit", async (e)=>{
+  e.preventDefault();
+  const title = $("editTitle").value.trim();
+  if(!title || !editingId){ $("editMsg").className="msg err"; $("editMsg").textContent="Title লিখুন।"; return; }
+  const patch = {
+    title, description: $("editDesc").value.trim(),
+    category: $("editCategory").value,
+    tags: $("editTags").value.split(",").map(t=>t.trim()).filter(Boolean)
+  };
+  updateLocalVideo(editingId, patch);
+  const v = localVideos().find(x=>x.id===editingId);
+  $("editModal").hidden = true; editingId = null;
+  loadCatalog();
+  if(v && v.storage !== "device" && githubConnected()){
+    try{
+      await ghUpdateCatalog(videos => videos.map(x => x.id === v.id ? publicEntry(v) : x));
+      toast("Video update হয়ে গেছে ✓ Website update হতে ~১ মিনিট লাগতে পারে।");
+    }catch(err){ toast("এই deviceএ update হয়েছে, GitHub catalogএ হয়নি: " + err.message); }
+  }else{
+    toast("Video update হয়ে গেছে ✓");
+  }
+});
+
+/* ---------- Catalog export / import ---------- */
 $("exportCatalogBtn").addEventListener("click", ()=>{
-  const blob = new Blob([JSON.stringify({videos: localVideos()}, null, 2)], {type:"application/json"});
+  const videos = localVideos().map(v => v.storage === "device"
+    ? Object.assign({}, v, {src:""}) : v);
+  const blob = new Blob([JSON.stringify({videos}, null, 2)], {type:"application/json"});
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = "videos.json"; a.click();
   URL.revokeObjectURL(a.href);
   toast("videos.json download হয়ে গেছে");
+});
+$("importCatalogFile").addEventListener("change", async ()=>{
+  const f = $("importCatalogFile").files[0]; if(!f) return;
+  try{
+    const data = JSON.parse(await f.text());
+    const incoming = Array.isArray(data) ? data : (data.videos || []);
+    const existing = new Set(localVideos().map(v=>v.id));
+    let added = 0;
+    for(const v of incoming){
+      if(!v || !v.id || existing.has(v.id)) continue;
+      if(v.storage !== "device" && !v.src) continue;
+      addLocalVideo(v); added++;
+    }
+    await loadCatalog();
+    toast(added + "টা video catalogএ যোগ হয়েছে ✓");
+  }catch(e){ toast("এই fileটা পড়া যাচ্ছে না — ঠিক videos.json দিন"); }
+  $("importCatalogFile").value = "";
 });
 
 loadCatalog();
