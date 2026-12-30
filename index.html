@@ -26,6 +26,11 @@
     <p>Account না খুলেই video দেখুন। শুধু admin video upload করতে পারে।</p>
   </section>
 
+  <section id="storiesSection" hidden>
+    <h2>Stories</h2>
+    <div id="storiesRow" class="storiesrow"></div>
+  </section>
+
   <section id="continueSection" hidden>
     <h2>▶ Continue watching</h2>
     <div id="continueRow" class="rowscroll"></div>
@@ -65,11 +70,12 @@
         <span id="storageText" class="note">হিসাব হচ্ছে…</span>
       </div>
       <div class="progress storagebar"><div id="storageBar"></div></div>
-      <p class="note small" id="storageNote">GitHub connect করা থাকলে upload সরাসরি GitHub repoতে যাবে — সবাই freeতে দেখতে পারবে। Connect না থাকলে video শুধু এই deviceএ থাকবে।</p>
+      <p class="note small" id="storageNote">Historian connect করা থাকলে upload সরাসরি Historian storageএ যাবে — সবাই freeতে দেখতে পারবে। GitHub connect থাকলে তালিকাটাও সবার জন্য public হবে। কিছুই connect না থাকলে video শুধু এই deviceএ থাকবে।</p>
     </div>
     <nav class="tabs">
       <button type="button" data-tab="upload" class="tab active">⬆ Upload</button>
       <button type="button" data-tab="myvideos" class="tab">🎞 My videos</button>
+      <button type="button" data-tab="stories" class="tab">⭕ Stories</button>
       <button type="button" data-tab="settings" class="tab">⚙ Settings</button>
     </nav>
 
@@ -109,7 +115,14 @@
         </div>
         <p id="uploadMsg" class="msg" role="status"></p>
         <button class="btn primary big" id="uploadSubmit" type="submit">Upload করুন</button>
-        <p class="note">GitHub connect করা থাকলে videoটা সরাসরি GitHubএ upload হয়ে সবার জন্য public হয়ে যাবে (সর্বোচ্চ 95MB)। Connect না থাকলে শুধু এই deviceএ save হবে।</p>
+        <label>Storage বেছে নিন
+          <select id="upStorage">
+            <option value="historian">Historian storage (সবার জন্য public)</option>
+            <option value="github">GitHub repo storage (সর্বোচ্চ 95MB)</option>
+            <option value="device">শুধু এই deviceএ</option>
+          </select>
+        </label>
+        <p class="note" id="upStorageNote">Historian connect করা থাকলে videoটা Historian storageএ upload হয়ে public linkএ চলবে। সবার তালিকায় দেখাতে GitHubও connect করে রাখুন।</p>
       </form>
     </div>
 
@@ -117,7 +130,54 @@
       <div id="myVideoList"></div>
     </div>
 
+    <div id="tab-stories" class="tabpanel" hidden>
+      <form id="storyForm">
+        <h3>⭕ নতুন story দিন</h3>
+        <p class="note">Photo অথবা ছোট vertical video — story ২৪ ঘণ্টা থাকবে, সবাই দেখতে পারবে। Historian connect থাকলে media Historian storageএ যাবে।</p>
+        <label>Story photo / video
+          <input id="storyFile" type="file" accept="image/*,video/*" required>
+        </label>
+        <label>Caption (optional)
+          <input id="storyCaption" type="text" maxlength="140" placeholder="Storyতে লেখা…">
+        </label>
+        <div id="storyProgressWrap" hidden>
+          <div class="progress"><div id="storyProgressBar"></div></div>
+          <p id="storyProgressText" class="note"></p>
+        </div>
+        <p id="storyMsg" class="msg" role="status"></p>
+        <button class="btn primary big" id="storySubmit" type="submit">Story publish করুন</button>
+      </form>
+      <h3>আমার stories</h3>
+      <div id="myStoryList"></div>
+    </div>
+
     <div id="tab-settings" class="tabpanel" hidden>
+      <h3>🗄 Historian storage connect</h3>
+      <p class="note">Historian connect করলে video আর story সরাসরি আপনার Historian storageএ upload হবে, public linkএ সবাই দেখতে পারবে। API keyটা শুধু এই browserএ থাকবে — কারো সাথে share করবেন না, chatএও পাঠাবেন না, শুধু এখানেই বসান।</p>
+      <form id="historianForm">
+        <label>Historian base URL
+          <input id="histBaseUrl" type="url" value="https://historian-production-f18cb34b.up.railway.app">
+        </label>
+        <label>Historian API key
+          <input id="histApiKey" type="password" placeholder="API key এখানে বসান" autocomplete="off">
+        </label>
+        <div class="btnrow">
+          <button class="btn primary" type="submit">Connect করুন</button>
+          <button class="btn" type="button" id="histTestBtn">Test করুন</button>
+          <button class="btn ghost" type="button" id="histDisconnectBtn">Disconnect</button>
+        </div>
+        <p id="histMsg" class="msg" role="status"></p>
+        <p class="note">সীমা: Historian serverএ একবারে সর্বোচ্চ প্রায় 50MB, মোট প্রায় 400MB পর্যন্ত। বড় video টুকরো টুকরো (chunked) upload হবে, serverএর সীমা পার হলে error দেখাবে।</p>
+      </form>
+      <h3>Historian থেকে import</h3>
+      <p class="note">Historian storageএ আগে থেকে থাকা file এখানে video হিসেবে যোগ করুন।</p>
+      <div class="btnrow">
+        <input id="histImportSearch" type="search" placeholder="Historian file খুঁজুন…" style="flex:1;min-width:180px">
+        <button class="btn" type="button" id="histImportBtn">File দেখুন</button>
+      </div>
+      <p id="histImportMsg" class="msg" role="status"></p>
+      <div id="histImportList"></div>
+      <hr>
       <h3>🌐 GitHub connect — free public storage</h3>
       <p class="note">একবার connect করলেই এরপর প্রতিটা upload সরাসরি GitHub repoতে যাবে, আর সবাই এই websiteএ freeতে video দেখতে পারবে। Tokenটা শুধু এই browserএ থাকবে, কারো সাথে share করবেন না।</p>
       <ol class="steps">
@@ -190,6 +250,20 @@
     </div>
     <h3>আরো video</h3>
     <div id="relatedRow" class="rowscroll"></div>
+  </div>
+</div>
+
+<div id="storyModal" class="modal" hidden role="dialog" aria-modal="true" aria-label="Story viewer">
+  <div class="modalbox storybox">
+    <button class="closebtn" id="storyClose" type="button" aria-label="Close">✕</button>
+    <img id="storyImg" alt="" hidden>
+    <video id="storyVideo" controls playsinline hidden></video>
+    <p id="storyCaptionView"></p>
+    <p id="storyMeta" class="note"></p>
+    <div class="btnrow">
+      <button class="btn" id="storyPrev" type="button">← আগেরটা</button>
+      <button class="btn" id="storyNext" type="button">পরেরটা →</button>
+    </div>
   </div>
 </div>
 

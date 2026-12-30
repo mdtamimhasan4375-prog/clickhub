@@ -3,7 +3,8 @@
    catalog/history/admin localStorage-এ। কোনো বাইরের service লাগে না। */
 const $ = (id) => document.getElementById(id);
 const LS = { videos:"clickhub_videos", history:"clickhub_history", admin:"clickhub_admin",
-  session:"clickhub_admin_session", github:"clickhub_github" };
+  session:"clickhub_admin_session", github:"clickhub_github",
+  historian:"clickhub_historian", stories:"clickhub_stories" };
 const GH_MAX_BYTES = 95 * 1024 * 1024; // GitHub Contents API practical limit
 const CATEGORIES = ["All","General","Music","Funny","Education","Islamic","Sports","News","Other"];
 let catalog = [], activeCategory = "All", currentVideo = null, editingId = null;
@@ -98,7 +99,9 @@ async function refreshStorageUsage(){
       }
     }
   }catch(e){}
-  el.textContent = text + (githubConnected() ? " • 🌐 GitHub connected (public)" : " • GitHub connect করা নেই");
+  el.textContent = text +
+    (historianConnected() ? " • 🗄 Historian connected" : " • Historian connect করা নেই") +
+    (githubConnected() ? " • 🌐 GitHub connected (public তালিকা)" : " • GitHub connect করা নেই");
   $("storageBar").style.width = pct + "%";
 }
 
@@ -178,28 +181,31 @@ function publicEntry(v){
     tags:v.tags||[], thumbnail:v.thumbnail||"", createdAt:v.createdAt, views:v.views||0,
     storage:v.storage, src:v.src||""};
   if(v.repoPath) out.repoPath = v.repoPath;
+  if(v.historianId) out.historianId = v.historianId;
+  if(v.thumbHistorianId) out.thumbHistorianId = v.thumbHistorianId;
   if(v.size) out.size = v.size;
   return out;
 }
-async function ghUpdateCatalog(mutator){
+async function ghUpdateJsonFile(path, key, mutator){
   for(let attempt = 0; attempt < 2; attempt++){
-    const current = await ghGetFile("videos.json");
-    let videos = [];
+    const current = await ghGetFile(path);
+    let items = [];
     if(current && current.text){
-      try{ const parsed = JSON.parse(current.text); videos = Array.isArray(parsed) ? parsed : (parsed.videos || []); }catch(e){}
+      try{ const parsed = JSON.parse(current.text); items = Array.isArray(parsed) ? parsed : (parsed[key] || []); }catch(e){}
     }
-    videos = mutator(videos.slice());
+    items = mutator(items.slice());
     try{
-      await ghPutFile("videos.json",
-        textToBase64(JSON.stringify({videos}, null, 2)),
-        "Update ClickHub catalog", current ? current.sha : undefined);
-      return videos;
+      await ghPutFile(path,
+        textToBase64(JSON.stringify({[key]: items}, null, 2)),
+        "Update ClickHub " + key, current ? current.sha : undefined);
+      return items;
     }catch(err){
       if(err.status === 409 && attempt === 0) continue; // অন্য কেউ বদলেছে — fresh sha নিয়ে আবার
       throw err;
     }
   }
 }
+function ghUpdateCatalog(mutator){ return ghUpdateJsonFile("videos.json", "videos", mutator); }
 function safeFileName(name){
   return String(name || "video.mp4").replace(/[^\w.\-]+/g, "-").replace(/^-+|-+$/g, "") || "video.mp4";
 }
@@ -271,6 +277,264 @@ async function testGitHub(){
   }catch(err){ msg.className = "msg err"; msg.textContent = "✗ " + err.message; return false; }
 }
 
+
+/* ---------- Historian storage (key শুধু এই browserএ) ---------- */
+const HIST_DEFAULT_URL = "https://historian-production-f18cb34b.up.railway.app";
+const HIST_SINGLE_MAX = 40 * 1024 * 1024; // এর বড় হলে chunked
+function historianSettings(){
+  return loadJSON(LS.historian, {baseUrl:HIST_DEFAULT_URL, apiKey:""});
+}
+function historianConnected(){ const s = historianSettings(); return !!(s.baseUrl && s.apiKey); }
+function histBase(){ return String(historianSettings().baseUrl || HIST_DEFAULT_URL).replace(/\/+$/,""); }
+async function histApi(path, options = {}){
+  const s = historianSettings();
+  const headers = Object.assign({"X-API-Key": s.apiKey}, options.headers || {});
+  let res;
+  try{ res = await fetch(histBase() + path, Object.assign({}, options, {headers})); }
+  catch(e){ throw new Error("Historian serverএ পৌঁছানো যাচ্ছে না — internet connection আর base URL check করুন।"); }
+  let data = null; try{ data = await res.json(); }catch(e){}
+  if(!res.ok){
+    const apiErr = data && data.error ? String(data.error) : "";
+    const err = new Error(
+      res.status === 401 || res.status === 403 ? "Historian API keyটা কাজ করছে না — ঠিক keyটা বসিয়ে আবার connect করুন।" :
+      res.status === 404 ? "Historianএ fileটা পাওয়া যাচ্ছে না।" :
+      res.status === 413 ? "Fileটা Historianএর সীমার চেয়ে বড় (একবারে প্রায় 50MB, মোট প্রায় 400MB)। ছোট করে আবার চেষ্টা করুন।" + (apiErr ? " (" + apiErr + ")" : "") :
+      "Historian error: " + res.status + (apiErr ? " (" + apiErr + ")" : ""));
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+async function histMakePublic(fileId){
+  return histApi("/api/files/" + encodeURIComponent(fileId), {
+    method: "PATCH",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({public: true})
+  });
+}
+async function histUpload(blob, fileName, mime, onProgress){
+  /* ছোট file: একবারে public=1 দিয়ে; বড় file: chunked, শেষে public */
+  const progress = onProgress || (()=>{});
+  if(blob.size <= HIST_SINGLE_MAX){
+    progress(20, "Historian storageএ upload হচ্ছে… (" + fmtSize(blob.size) + ")");
+    const form = new FormData();
+    form.append("file", blob, fileName);
+    form.append("public", "1");
+    const data = await histApi("/api/files", {method: "POST", body: form});
+    progress(90, "Historianএ save হয়ে গেছে…");
+    return data;
+  }
+  progress(5, "বড় file — টুকরো টুকরো করে Historianএ upload হচ্ছে…");
+  const session = await histApi("/api/uploads", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({name: fileName, size: blob.size, mime: mime || blob.type || "application/octet-stream"})
+  });
+  const uploadId = session.upload_id || session.id;
+  const chunkSize = session.chunk_size || (8 * 1024 * 1024);
+  const totalChunks = session.total_chunks || Math.ceil(blob.size / chunkSize);
+  for(let i = 0; i < totalChunks; i++){
+    const chunk = blob.slice(i * chunkSize, Math.min(blob.size, (i + 1) * chunkSize));
+    let lastErr = null;
+    for(let attempt = 0; attempt < 2; attempt++){
+      try{
+        await histApi("/api/uploads/" + encodeURIComponent(uploadId) + "/chunks/" + i, {
+          method: "PUT",
+          headers: {"Content-Type": "application/octet-stream"},
+          body: chunk
+        });
+        lastErr = null; break;
+      }catch(err){ lastErr = err; }
+    }
+    if(lastErr) throw lastErr;
+    progress(5 + Math.round(((i + 1) / totalChunks) * 80),
+      "Historianএ upload হচ্ছে… টুকরো " + (i + 1) + " / " + totalChunks);
+  }
+  progress(88, "Upload শেষ হচ্ছে…");
+  let data = await histApi("/api/uploads/" + encodeURIComponent(uploadId) + "/complete", {method: "POST"});
+  if(data && data.id && !data.public){
+    try{ data = await histMakePublic(data.id); }catch(e){ /* public_url থাকলে চলবে */ }
+  }
+  progress(95, "Historianএ save হয়ে গেছে…");
+  return data;
+}
+function histPublicUrl(data){
+  if(data && data.public_url) return data.public_url;
+  if(data && data.id) return histBase() + "/f/" + data.id;
+  return "";
+}
+async function dataUrlToBlob(dataUrl){
+  const res = await fetch(dataUrl);
+  return res.blob();
+}
+async function publishToHistorian(entry, fileBlob, fileName, onProgress){
+  const data = await histUpload(fileBlob, fileName, fileBlob.type, (pct, text)=>
+    onProgress(Math.round(pct * 0.8), text));
+  entry.storage = "historian";
+  entry.historianId = data.id;
+  entry.src = histPublicUrl(data);
+  delete entry.repoPath;
+  if(entry.thumbnail && entry.thumbnail.startsWith("data:")){
+    try{
+      onProgress(85, "Thumbnail Historianএ upload হচ্ছে…");
+      const thumbBlob = await dataUrlToBlob(entry.thumbnail);
+      const thumb = await histUpload(thumbBlob, entry.id + ".jpg", "image/jpeg", ()=>{});
+      entry.thumbHistorianId = thumb.id;
+      entry.thumbnail = histPublicUrl(thumb);
+    }catch(e){ /* thumbnail এই deviceএই থাকবে */ }
+  }
+  return entry;
+}
+async function syncCatalogToGitHub(entry, onProgress){
+  /* GitHub connected থাকলে তালিকা সবার জন্য public; না থাকলে শুধু এই deviceএর তালিকায় */
+  if(!githubConnected()) return false;
+  onProgress(92, "সবার তালিকায় যোগ হচ্ছে…");
+  await ghUpdateCatalog(videos => [publicEntry(entry), ...videos.filter(v => v.id !== entry.id)]);
+  onProgress(100, "Public হয়ে গেছে ✓ Website update হতে ~১ মিনিট লাগতে পারে।");
+  return true;
+}
+function loadHistorianSettings(){
+  const s = historianSettings();
+  $("histBaseUrl").value = s.baseUrl || HIST_DEFAULT_URL;
+  $("histApiKey").value = s.apiKey || "";
+  const msg = $("histMsg");
+  if(historianConnected()){ msg.className = "msg ok"; msg.textContent = "✓ Historian connected — upload সরাসরি Historian storageএ যাবে।"; }
+  updateStorageChoiceDefault();
+}
+function saveHistorianSettings(){
+  saveJSON(LS.historian, {
+    baseUrl: $("histBaseUrl").value.trim().replace(/\/+$/,"") || HIST_DEFAULT_URL,
+    apiKey: $("histApiKey").value.trim()
+  });
+}
+async function testHistorian(){
+  saveHistorianSettings();
+  const msg = $("histMsg"); msg.className = "msg"; msg.textContent = "Test হচ্ছে…";
+  if(!historianConnected()){ msg.className="msg err"; msg.textContent="আগে API keyটা বসান।"; return false; }
+  try{
+    await histApi("/api/files?limit=1");
+    msg.className = "msg ok";
+    msg.textContent = "✓ Historian connected! এখন upload করলেই video/story Historian storageএ যাবে, সবাই দেখতে পারবে।";
+    refreshStorageUsage(); updateStorageChoiceDefault(); renderMyVideos();
+    return true;
+  }catch(err){ msg.className = "msg err"; msg.textContent = "✗ " + err.message; return false; }
+}
+function updateStorageChoiceDefault(){
+  const sel = $("upStorage"); if(!sel) return;
+  sel.value = historianConnected() ? "historian" : githubConnected() ? "github" : "device";
+  const note = $("upStorageNote");
+  if(note) note.textContent = historianConnected()
+    ? "Historian connected আছে — videoটা Historian storageএ upload হয়ে public linkএ চলবে।" +
+      (githubConnected() ? " তালিকাটাও সবার জন্য public হবে।" : " সবার তালিকায় দেখাতে GitHubও connect করে রাখুন, অথবা videoর public linkটা সরাসরি share করুন।")
+    : githubConnected()
+      ? "GitHub connected আছে — videoটা GitHub repoতে upload হয়ে সবার জন্য public হবে (সর্বোচ্চ 95MB)।"
+      : "কিছুই connect করা নেই — videoটা শুধু এই deviceএ থাকবে। সবার জন্য public করতে Settings থেকে Historian অথবা GitHub connect করুন।";
+}
+
+/* ---------- Stories (২৪ ঘণ্টা, Historian storage) ---------- */
+let stories = [], storyIndex = 0;
+function localStories(){ return loadJSON(LS.stories, []); }
+function addLocalStory(st){ const list = localStories(); list.unshift(st); saveJSON(LS.stories, list); }
+function removeLocalStory(id){ saveJSON(LS.stories, localStories().filter(s=>s.id!==id)); }
+function publicStoryEntry(st){
+  return {id:st.id, src:st.src, type:st.type, caption:st.caption||"",
+    historianId:st.historianId||"", createdAt:st.createdAt, expiresAt:st.expiresAt};
+}
+async function syncStoriesToGitHub(){
+  if(!githubConnected()) return false;
+  const now = Date.now();
+  const pub = localStories().filter(s=>s.src && s.expiresAt > now).map(publicStoryEntry);
+  await ghUpdateJsonFile("stories.json", "stories", () => pub);
+  return true;
+}
+async function loadStories(){
+  let remote = [];
+  try{
+    const res = await fetch("stories.json", {cache:"no-store"});
+    if(res.ok){ const data = await res.json(); remote = Array.isArray(data) ? data : (data.stories || []); }
+  }catch(e){}
+  const now = Date.now(), seen = new Set();
+  stories = [];
+  for(const st of [...localStories(), ...remote]){
+    if(!st || seen.has(st.id) || !st.expiresAt || st.expiresAt <= now) continue;
+    if(st.storage !== "device" && !st.src) continue;
+    seen.add(st.id); stories.push(st);
+  }
+  stories.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
+  renderStories(); renderMyStories();
+}
+async function storySrc(st){
+  if(st.src) return st.src;
+  try{
+    const rec = await storeGet(st.id);
+    if(rec && rec.blob) return URL.createObjectURL(rec.blob);
+  }catch(e){}
+  return "";
+}
+function renderStories(){
+  const row = $("storiesRow"); if(!row) return;
+  $("storiesSection").hidden = stories.length === 0;
+  row.innerHTML = stories.map((st,i)=>`
+    <button class="storycircle" type="button" data-story="${i}" aria-label="Story দেখুন">
+      <span class="storyring">${st.type==="image" && st.src
+        ? `<img src="${esc(st.src)}" alt="" loading="lazy">`
+        : `<span class="storyinitial">${st.type==="video" ? "▶" : "⭕"}</span>`}</span>
+      <small>${esc(st.caption || "Story")}</small>
+    </button>`).join("");
+  row.querySelectorAll("[data-story]").forEach(el=>{
+    el.addEventListener("click", ()=>openStory(Number(el.dataset.story)));
+  });
+}
+async function openStory(i){
+  if(!stories.length) return;
+  storyIndex = Math.max(0, Math.min(i, stories.length - 1));
+  const st = stories[storyIndex];
+  const src = await storySrc(st);
+  const img = $("storyImg"), video = $("storyVideo");
+  img.hidden = st.type !== "image";
+  video.hidden = st.type !== "video";
+  if(st.type === "image") img.src = src;
+  if(st.type === "video"){ video.src = src; video.play().catch(()=>{}); }
+  $("storyCaptionView").textContent = st.caption || "";
+  const hoursLeft = Math.max(0, Math.round((st.expiresAt - Date.now()) / 3600000));
+  $("storyMeta").textContent = "আরো প্রায় " + hoursLeft + " ঘণ্টা থাকবে • " + (storyIndex + 1) + " / " + stories.length;
+  $("storyModal").hidden = false;
+  document.body.style.overflow = "hidden";
+}
+function closeStory(){
+  const video = $("storyVideo");
+  video.pause(); video.removeAttribute("src"); video.load();
+  $("storyImg").removeAttribute("src");
+  $("storyModal").hidden = true;
+  document.body.style.overflow = "";
+}
+function renderMyStories(){
+  const box = $("myStoryList"); if(!box) return;
+  const now = Date.now();
+  const list = localStories().filter(s=>s.expiresAt > now);
+  if(!list.length){ box.innerHTML = "<p class='note'>এখন কোনো story নেই। উপরে থেকে প্রথম storyটা দিন।</p>"; return; }
+  box.innerHTML = list.map(st=>`
+    <div class="myitem">
+      <div><strong>${esc(st.caption || "Story")}</strong>
+      <small>${st.type==="video"?"Video":"Photo"} • ${fmtDate(st.createdAt)} • ${st.storage==="device"?"শুধু এই deviceএ":"🌐 Public (Historian)"}</small></div>
+      <span class="btnrow">
+        <button class="btn ghost" type="button" data-delstory="${esc(st.id)}">Delete</button>
+      </span>
+    </div>`).join("");
+  box.querySelectorAll("[data-delstory]").forEach(b=>b.addEventListener("click", async ()=>{
+    const st = localStories().find(x=>x.id===b.dataset.delstory);
+    if(!confirm("এই storyটা delete করবেন?")) return;
+    if(st && st.historianId && historianConnected()){
+      try{ await histApi("/api/files/" + encodeURIComponent(st.historianId), {method:"DELETE"}); }
+      catch(err){ if(err.status !== 404){ toast("Historian থেকে delete হয়নি: " + err.message); return; } }
+    }
+    removeLocalStory(b.dataset.delstory);
+    await storeDelete(b.dataset.delstory).catch(()=>{});
+    try{ await syncStoriesToGitHub(); }catch(e){}
+    await loadStories(); toast("Story delete হয়ে গেছে");
+  }));
+}
+
 /* ---------- Catalog ---------- */
 async function loadCatalog(){
   let remote = [];
@@ -286,6 +550,7 @@ async function loadCatalog(){
     seen.add(v.id); catalog.push(v);
   }
   renderChips(); renderGrid(); renderContinue(); renderMyVideos();
+  loadStories();
   const vid = new URLSearchParams(location.search).get("v");
   if(vid){ const v = catalog.find(x=>x.id===vid); if(v) openPlayer(v); }
 }
@@ -419,7 +684,7 @@ $("sortSelect").addEventListener("change", renderGrid);
 $("clearHistoryBtn").addEventListener("click", ()=>{ localStorage.removeItem(LS.history); renderContinue(); toast("History মুছে গেছে"); });
 $("logoHome").addEventListener("click", e=>{ e.preventDefault(); activeCategory="All"; $("searchInput").value=""; renderChips(); renderGrid(); window.scrollTo({top:0,behavior:"smooth"}); });
 document.addEventListener("keydown", e=>{
-  if(e.key==="Escape"){ closePlayer(); $("loginModal").hidden=true; $("editModal").hidden=true; }
+  if(e.key==="Escape"){ closePlayer(); closeStory(); $("loginModal").hidden=true; $("editModal").hidden=true; }
 });
 
 /* ---------- Admin auth (frontend gate, hashed in localStorage) ---------- */
@@ -430,7 +695,7 @@ function refreshAdminUI(){
   $("adminPanel").hidden = !logged;
   $("adminDot").hidden = !logged;
   if(logged){
-    renderMyVideos(); refreshStorageUsage(); loadGitHubSettings();
+    renderMyVideos(); renderMyStories(); refreshStorageUsage(); loadGitHubSettings(); loadHistorianSettings();
     const rec = adminRecord(); if(rec) $("newAdminId").value = rec.id;
   }
 }
@@ -480,10 +745,11 @@ $("logoutBtn").addEventListener("click", ()=>{
 document.querySelectorAll(".tab").forEach(tab=>{
   tab.addEventListener("click", ()=>{
     document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active", t===tab));
-    ["upload","myvideos","settings"].forEach(name=>{
+    ["upload","myvideos","stories","settings"].forEach(name=>{
       $("tab-"+name).hidden = name !== tab.dataset.tab;
     });
     if(tab.dataset.tab === "myvideos") renderMyVideos();
+    if(tab.dataset.tab === "stories") renderMyStories();
   });
 });
 $("changePassForm").addEventListener("submit", async (e)=>{
@@ -580,13 +846,23 @@ $("uploadForm").addEventListener("submit", async (e)=>{
       /* আগে এই deviceএ save — সঙ্গে সঙ্গে চলবে, public হোক বা না হোক */
       await saveVideoFile(entry.id, file, progress);
       entry.storage = "device"; entry.src = "";
-      if(githubConnected() && file.size <= GH_MAX_BYTES){
+      const choice = $("upStorage").value;
+      if(choice === "historian" && historianConnected()){
+        await publishToHistorian(entry, file, file.name, progress);
+        publicDone = await syncCatalogToGitHub(entry, progress);
+        if(!publicDone) note = "Videoটা Historian storageএ public linkএ আছে: " + entry.src +
+          " — সবার তালিকায় দেখাতে Settings থেকে একবার GitHub connect করুন, অথবা এই linkটা সরাসরি share করুন।";
+      }else if(choice === "historian"){
+        note = "Historian connect করা নেই, তাই এটা এখন শুধু এই deviceএ আছে। Settings থেকে Historian API key বসিয়ে connect করুন, তারপর My videos থেকে Public করুন।";
+      }else if(choice === "github" && githubConnected() && file.size <= GH_MAX_BYTES){
         await publishToGitHub(entry, file, file.name, progress);
         publicDone = true;
-      }else if(githubConnected()){
-        note = "Videoটা " + fmtSize(file.size) + " — GitHubএ সর্বোচ্চ 95MB হয়, তাই এটা শুধু এই deviceএ আছে। Compress করে ছোট করুন অথবা YouTube link দিয়ে সবার জন্য দিন।";
+      }else if(choice === "github" && githubConnected()){
+        note = "Videoটা " + fmtSize(file.size) + " — GitHubএ সর্বোচ্চ 95MB হয়, তাই এটা শুধু এই deviceএ আছে। Historian storage বেছে নিন অথবা compress করে ছোট করুন।";
+      }else if(choice === "github"){
+        note = "GitHub connect করা নেই, তাই এটা এখন শুধু এই deviceএ আছে। Settings থেকে একবার GitHub connect করুন, তারপর My videos থেকে Public করুন।";
       }else{
-        note = "এটা এখন শুধু এই deviceএ আছে। সবার জন্য public করতে Settings থেকে একবার GitHub connect করুন, তারপর My videos থেকে Public করুন।";
+        note = "এটা শুধু এই deviceএ আছে। সবার জন্য public করতে My videos থেকে Public করুন (Historian/GitHub connect থাকলে)।";
       }
     }else{
       const yt = youtubeId(url);
@@ -632,10 +908,10 @@ function renderMyVideos(){
   box.innerHTML = list.map(v=>`
     <div class="myitem">
       <div><strong>${esc(v.title)}</strong>
-      <small>${esc(v.category||"General")} • ${fmtDate(v.createdAt)}${v.size?" • "+fmtSize(v.size):""} • ${v.storage==="device"?"শুধু এই deviceএ":v.storage==="github"?"🌐 Public (GitHub)":v.storage==="youtube"?"🌐 Public (YouTube)":"🌐 Public (URL)"}${v.views?" • "+v.views+" views":""}</small></div>
+      <small>${esc(v.category||"General")} • ${fmtDate(v.createdAt)}${v.size?" • "+fmtSize(v.size):""} • ${v.storage==="device"?"শুধু এই deviceএ":v.storage==="historian"?"🌐 Public (Historian)":v.storage==="github"?"🌐 Public (GitHub)":v.storage==="youtube"?"🌐 Public (YouTube)":"🌐 Public (URL)"}${v.views?" • "+v.views+" views":""}</small></div>
       <span class="btnrow">
         <button class="btn" type="button" data-play="${esc(v.id)}">▶ দেখুন</button>
-        ${v.storage==="device" && githubConnected() ? `<button class="btn primary" type="button" data-publish="${esc(v.id)}">🌐 Public করুন</button>` : ""}
+        ${v.storage==="device" && (historianConnected() || githubConnected()) ? `<button class="btn primary" type="button" data-publish="${esc(v.id)}">🌐 Public করুন</button>` : ""}
         <button class="btn" type="button" data-edit="${esc(v.id)}">✏ Edit</button>
         <button class="btn ghost" type="button" data-del="${esc(v.id)}">Delete</button>
       </span>
@@ -660,7 +936,12 @@ function renderMyVideos(){
       const rec = await storeGet(v.id);
       if(!rec || !rec.blob) throw new Error("এই deviceএর storageএ videoটা পাওয়া যাচ্ছে না।");
       const entry = Object.assign({}, v);
-      await publishToGitHub(entry, rec.blob, rec.name || (v.title + ".mp4"), ()=>{});
+      if(historianConnected()){
+        await publishToHistorian(entry, rec.blob, rec.name || (v.title + ".mp4"), ()=>{});
+        await syncCatalogToGitHub(entry, ()=>{});
+      }else{
+        await publishToGitHub(entry, rec.blob, rec.name || (v.title + ".mp4"), ()=>{});
+      }
       updateLocalVideo(v.id, entry);
       await loadCatalog(); toast("🌐 Public হয়ে গেছে ✓ Website update হতে ~১ মিনিট লাগতে পারে।");
     }catch(err){ toast("✗ " + err.message); b.disabled = false; b.textContent = "🌐 Public করুন"; }
@@ -668,9 +949,18 @@ function renderMyVideos(){
   box.querySelectorAll("[data-del]").forEach(b=>b.addEventListener("click", async ()=>{
     const v = localVideos().find(x=>x.id===b.dataset.del);
     if(!confirm("এই videoটা delete করবেন? Storage থেকেও মুছে যাবে।")) return;
-    if(v && (v.storage === "github" || v.storage === "youtube" || v.storage === "url") && githubConnected()){
-      try{ await ghDeleteVideo(v); }
-      catch(err){ toast("GitHub থেকে delete হয়নি: " + err.message); return; }
+    if(v && v.historianId && historianConnected()){
+      try{ await histApi("/api/files/" + encodeURIComponent(v.historianId), {method:"DELETE"}); }
+      catch(err){ if(err.status !== 404){ toast("Historian থেকে delete হয়নি: " + err.message); return; } }
+      if(v.thumbHistorianId)
+        await histApi("/api/files/" + encodeURIComponent(v.thumbHistorianId), {method:"DELETE"}).catch(()=>{});
+    }
+    if(v && v.storage !== "device" && githubConnected()){
+      try{
+        if(v.storage === "github") await ghDeleteVideo(v);
+        else await ghUpdateCatalog(videos => videos.filter(x => x.id !== v.id));
+      }
+      catch(err){ toast("GitHub তালিকা থেকে delete হয়নি: " + err.message); return; }
     }
     await storeDelete(b.dataset.del).catch(()=>{});
     if(blobUrls.has(b.dataset.del)){ URL.revokeObjectURL(blobUrls.get(b.dataset.del)); blobUrls.delete(b.dataset.del); }
@@ -729,6 +1019,112 @@ $("importCatalogFile").addEventListener("change", async ()=>{
   }catch(e){ toast("এই fileটা পড়া যাচ্ছে না — ঠিক videos.json দিন"); }
   $("importCatalogFile").value = "";
 });
+
+/* ---------- Historian connect form + import ---------- */
+$("historianForm").addEventListener("submit", async (e)=>{
+  e.preventDefault();
+  await testHistorian();
+});
+$("histTestBtn").addEventListener("click", testHistorian);
+$("histDisconnectBtn").addEventListener("click", ()=>{
+  saveJSON(LS.historian, {baseUrl: $("histBaseUrl").value.trim() || HIST_DEFAULT_URL, apiKey:""});
+  $("histApiKey").value = "";
+  const msg = $("histMsg"); msg.className = "msg ok";
+  msg.textContent = "Disconnect হয়ে গেছে — keyটা এই browser থেকে মুছে গেছে।";
+  refreshStorageUsage(); updateStorageChoiceDefault(); renderMyVideos();
+});
+$("histImportBtn").addEventListener("click", async ()=>{
+  const msg = $("histImportMsg"); msg.className = "msg";
+  const box = $("histImportList"); box.innerHTML = "";
+  if(!historianConnected()){ msg.className="msg err"; msg.textContent="আগে উপরে Historian connect করুন।"; return; }
+  msg.textContent = "Historian file আনা হচ্ছে…";
+  try{
+    const q = $("histImportSearch").value.trim();
+    const data = await histApi("/api/files?limit=100" + (q ? "&q=" + encodeURIComponent(q) : ""));
+    const files = (data && (data.files || data.items)) || (Array.isArray(data) ? data : []);
+    if(!files.length){ msg.textContent = "Historian storageএ কোনো file পাওয়া যায়নি।"; return; }
+    msg.className = "msg ok"; msg.textContent = files.length + "টা file পাওয়া গেছে — যেটা video হিসেবে যোগ করবেন, সেটায় চাপ দিন।";
+    box.innerHTML = files.map(f=>`
+      <div class="myitem">
+        <div><strong>${esc(f.name || f.id)}</strong>
+        <small>${esc(f.mime || "")}${f.size ? " • " + fmtSize(f.size) : ""}${f.public ? " • public" : ""}</small></div>
+        <span class="btnrow"><button class="btn primary" type="button" data-import="${esc(f.id)}">Video হিসেবে যোগ করুন</button></span>
+      </div>`).join("");
+    box.querySelectorAll("[data-import]").forEach(b=>b.addEventListener("click", async ()=>{
+      const f = files.find(x=>String(x.id) === b.dataset.import); if(!f) return;
+      b.disabled = true; b.textContent = "যোগ হচ্ছে…";
+      try{
+        let file = f;
+        if(!f.public){ try{ file = await histMakePublic(f.id); }catch(e){} }
+        const entry = {
+          id: "v_" + Date.now().toString(36),
+          title: String(f.name || "Historian video").replace(/\.[^.]+$/,"").replace(/[-_]+/g," "),
+          description: "", category: "General", tags: [], thumbnail: "",
+          createdAt: Date.now(), views: 0, size: f.size || 0,
+          storage: "historian", historianId: f.id,
+          src: histPublicUrl(file) || histPublicUrl(f)
+        };
+        addLocalVideo(entry);
+        const listed = await syncCatalogToGitHub(entry, ()=>{});
+        await loadCatalog();
+        toast(listed ? "✓ Video যোগ হয়ে গেছে, সবাই দেখতে পারবে (website update ~১ মিনিট)"
+                     : "✓ Video যোগ হয়ে গেছে এই deviceএর তালিকায় — সবার তালিকার জন্য GitHub connect করুন");
+        b.textContent = "যোগ হয়ে গেছে ✓";
+      }catch(err){ toast("✗ " + err.message); b.disabled = false; b.textContent = "Video হিসেবে যোগ করুন"; }
+    }));
+  }catch(err){ msg.className = "msg err"; msg.textContent = "✗ " + err.message; }
+});
+
+/* ---------- Story form + viewer ---------- */
+$("storyForm").addEventListener("submit", async (e)=>{
+  e.preventDefault();
+  const msg = $("storyMsg"); msg.className = "msg";
+  const file = $("storyFile").files[0];
+  if(!file){ msg.className="msg err"; msg.textContent="Storyর photo/video select করুন।"; return; }
+  const st = {
+    id: "s_" + Date.now().toString(36),
+    type: file.type.startsWith("video/") ? "video" : "image",
+    caption: $("storyCaption").value.trim(),
+    createdAt: Date.now(), expiresAt: Date.now() + 24 * 3600 * 1000,
+    storage: "device", src: ""
+  };
+  $("storySubmit").disabled = true;
+  const progress = (pct, text)=>{
+    $("storyProgressWrap").hidden = false;
+    $("storyProgressBar").style.width = pct + "%";
+    $("storyProgressText").textContent = text;
+  };
+  try{
+    let note = "";
+    if(historianConnected()){
+      const data = await histUpload(file, file.name, file.type, progress);
+      st.storage = "historian"; st.historianId = data.id; st.src = histPublicUrl(data);
+      addLocalStory(st);
+      const listed = await syncStoriesToGitHub().catch(()=>false);
+      note = listed ? "সবাই দেখতে পারবে (website update ~১ মিনিট)।"
+                    : "Historianএ public আছে, এই deviceএ এখনই দেখা যাবে। সবার তালিকার জন্য GitHub connect করুন।";
+    }else{
+      await saveVideoFile(st.id, file, progress);
+      addLocalStory(st);
+      note = "Historian connect করা নেই, তাই storyটা শুধু এই deviceএ দেখা যাবে। Settings থেকে Historian connect করলে সবার জন্য হবে।";
+    }
+    msg.className = "msg ok";
+    msg.textContent = "✓ Story publish হয়ে গেছে, ২৪ ঘণ্টা থাকবে। " + note;
+    e.target.reset();
+    $("storyProgressWrap").hidden = true;
+    await loadStories();
+  }catch(err){
+    $("storyProgressWrap").hidden = true;
+    msg.className = "msg err";
+    msg.textContent = "✗ Story publish হয়নি: " + (err.message || "আবার চেষ্টা করুন।");
+  }finally{
+    $("storySubmit").disabled = false;
+  }
+});
+$("storyClose").addEventListener("click", closeStory);
+$("storyModal").addEventListener("click", e=>{ if(e.target.id==="storyModal") closeStory(); });
+$("storyPrev").addEventListener("click", ()=>openStory(storyIndex - 1));
+$("storyNext").addEventListener("click", ()=>openStory(storyIndex + 1));
 
 loadCatalog();
 refreshAdminUI();
