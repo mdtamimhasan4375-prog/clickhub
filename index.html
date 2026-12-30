@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ClickHub — সবাই দেখতে পারবে, account ছাড়াই</title>
+<meta name="description" content="ClickHub video platform — watch videos without an account. Admin uploads with title and description, stored via Historian Storage.">
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23e50914'/%3E%3Ctext x='32' y='43' font-family='Arial' font-size='34' font-weight='bold' fill='white' text-anchor='middle'%3EC%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <a class="logo" href="#" id="logoHome" aria-label="ClickHub home">ClickHub</a>
+  <div class="searchwrap">
+    <input id="searchInput" type="search" placeholder="Video খুঁজুন… / Search videos" aria-label="Search videos">
+  </div>
+  <button id="adminIconBtn" class="manicon" type="button" aria-label="Admin" title="Admin">
+    <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><circle cx="12" cy="8" r="4.2" fill="currentColor"/><path d="M3.5 20.5c1.4-3.6 4.6-5.4 8.5-5.4s7.1 1.8 8.5 5.4" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+    <span id="adminDot" class="admindot" hidden></span>
+  </button>
+</header>
+
+<a class="fullbanner" href="https://muse.ai/s/video-platform-xcxu7dam4fui8/XE1iqgpvB0tbiqBdZBul0rqwi1eRYEcACRaca_xSbDw" target="_blank" rel="noopener">
+  <strong>▶ Full ClickHub platform খুলুন</strong>
+  <span>সব video সবার জন্য ওখানেই চলবে — platform storageসহ আসল platform। এই GitHub versionটা Historian storageএর জন্য।</span>
+</a>
+
+<main>
+  <section class="hero">
+    <h1>ClickHub</h1>
+    <p>Account না খুলেই video দেখুন। শুধু admin video upload করতে পারে।</p>
+  </section>
+
+  <section id="continueSection" hidden>
+    <h2>▶ Continue watching</h2>
+    <div id="continueRow" class="rowscroll"></div>
+    <button id="clearHistoryBtn" class="linkbtn" type="button">History মুছুন</button>
+  </section>
+
+  <section class="controls" aria-label="Video controls">
+    <div id="categoryChips" class="chips"></div>
+    <label class="sortlabel">Sort
+      <select id="sortSelect" aria-label="Sort videos">
+        <option value="newest">Newest first</option>
+        <option value="oldest">Oldest first</option>
+        <option value="title">Title A–Z</option>
+        <option value="views">Most watched</option>
+      </select>
+    </label>
+  </section>
+
+  <section>
+    <h2 id="gridTitle">সব video</h2>
+    <div id="videoGrid" class="grid"></div>
+    <div id="emptyState" class="empty" hidden>
+      <p class="emptyicon">🎬</p>
+      <h3>এখনো কোনো video নেই</h3>
+      <p>Admin উপরের man iconএ click করে login করে প্রথম video upload করলে এখানে দেখা যাবে।<br>
+      সব video দেখতে <a href="https://muse.ai/s/video-platform-xcxu7dam4fui8/XE1iqgpvB0tbiqBdZBul0rqwi1eRYEcACRaca_xSbDw" target="_blank" rel="noopener">full ClickHub platform</a> খুলুন।</p>
+    </div>
+  </section>
+
+  <section id="adminPanel" hidden>
+    <div class="adminhead">
+      <h2>Admin panel</h2>
+      <button id="logoutBtn" class="btn ghost" type="button">Logout</button>
+    </div>
+    <p class="note">⚠ GitHub versionএ admin login শুধু এই browserএর gate — আসল সুরক্ষা Historian API keyতে। Key কখনো কারো সাথে share করবেন না, এই pageএর codeএ key নেই।</p>
+    <nav class="tabs">
+      <button type="button" data-tab="upload" class="tab active">⬆ Upload</button>
+      <button type="button" data-tab="historian" class="tab">🗄 Historian</button>
+      <button type="button" data-tab="myvideos" class="tab">🎞 My videos</button>
+      <button type="button" data-tab="settings" class="tab">⚙ Settings</button>
+    </nav>
+
+    <div id="tab-upload" class="tabpanel">
+      <form id="uploadForm">
+        <label>Video file
+          <input id="upFile" type="file" accept="video/*">
+        </label>
+        <label>অথবা direct video URL (public link)
+          <input id="upUrl" type="url" placeholder="https://…/video.mp4">
+        </label>
+        <label>Title *
+          <input id="upTitle" type="text" required maxlength="140" placeholder="Videoর title লিখুন">
+        </label>
+        <label>Description
+          <textarea id="upDesc" rows="4" maxlength="2000" placeholder="Video সম্পর্কে লিখুন…"></textarea>
+        </label>
+        <div class="formrow">
+          <label>Category
+            <select id="upCategory">
+              <option>General</option><option>Music</option><option>Funny</option>
+              <option>Education</option><option>Islamic</option><option>Sports</option>
+              <option>News</option><option>Other</option>
+            </select>
+          </label>
+          <label>Tags (comma দিয়ে)
+            <input id="upTags" type="text" placeholder="funny, dhaka, song">
+          </label>
+        </div>
+        <label>Thumbnail image (optional)
+          <input id="upThumb" type="file" accept="image/*">
+        </label>
+        <img id="thumbPreview" class="thumbpreview" alt="" hidden>
+        <div id="uploadProgressWrap" hidden>
+          <div class="progress"><div id="uploadProgressBar"></div></div>
+          <p id="uploadProgressText" class="note"></p>
+        </div>
+        <p id="uploadMsg" class="msg" role="status"></p>
+        <button class="btn primary big" type="submit">Upload করুন</button>
+        <p class="note">File upload Historian storageএ যাবে — আগে Historian tabএ base URL + API key বসিয়ে test করুন। শুধু URL দিলে Historian ছাড়াই video যোগ হবে।</p>
+      </form>
+    </div>
+
+    <div id="tab-historian" class="tabpanel" hidden>
+      <form id="historianForm">
+        <label>Historian base URL
+          <input id="histUrl" type="url" placeholder="http://192.168.0.114:8765 অথবা public server URL">
+        </label>
+        <label>API key (শুধু এই browserএ থাকবে)
+          <input id="histKey" type="password" placeholder="hist_…" autocomplete="off">
+        </label>
+        <div class="btnrow">
+          <button class="btn primary" type="submit">Save করুন</button>
+          <button class="btn" type="button" id="histTestBtn">Test connection</button>
+          <button class="btn ghost" type="button" id="histClearBtn">Key মুছুন</button>
+        </div>
+        <p id="histMsg" class="msg" role="status"></p>
+        <p class="note">📱 Local server হলে: phone চালু + Historian appএ server ▶ চালু + একই Wi-Fi লাগবে। Internetএর সবার জন্য deployed public Historian URL লাগবে — local address বাইরে থেকে চলবে না।</p>
+      </form>
+      <hr>
+      <h3>Historian files</h3>
+      <div class="formrow">
+        <input id="histSearch" type="search" placeholder="File নাম দিয়ে খুঁজুন">
+        <button class="btn" type="button" id="histListBtn">List দেখুন</button>
+      </div>
+      <div id="histFiles"></div>
+    </div>
+
+    <div id="tab-myvideos" class="tabpanel" hidden>
+      <div id="myVideoList"></div>
+    </div>
+
+    <div id="tab-settings" class="tabpanel" hidden>
+      <form id="changePassForm">
+        <h3>Admin ID / password বদলান</h3>
+        <label>নতুন Admin ID
+          <input id="newAdminId" type="text" autocomplete="username">
+        </label>
+        <label>নতুন password
+          <input id="newAdminPass" type="password" autocomplete="new-password" minlength="6">
+        </label>
+        <p id="settingsMsg" class="msg" role="status"></p>
+        <button class="btn primary" type="submit">বদলে ফেলুন</button>
+      </form>
+      <hr>
+      <button class="btn ghost" type="button" id="exportCatalogBtn">Catalog export (videos.json)</button>
+      <p class="note">Export করা fileটা repoর videos.jsonএ বসালে সবাই ওই video list দেখতে পাবে।</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span class="logo footlogo">ClickHub</span>
+  <p>সবাই দেখতে পারবে, account ছাড়াই। শুধু admin upload করতে পারে।</p>
+  <p><a href="https://muse.ai/s/video-platform-xcxu7dam4fui8/XE1iqgpvB0tbiqBdZBul0rqwi1eRYEcACRaca_xSbDw" target="_blank" rel="noopener">Full ClickHub platform</a></p>
+</footer>
+
+<div id="playerModal" class="modal" hidden role="dialog" aria-modal="true" aria-label="Video player">
+  <div class="modalbox playerbox">
+    <button class="closebtn" id="playerClose" type="button" aria-label="Close">✕</button>
+    <video id="playerVideo" controls playsinline preload="metadata"></video>
+    <h2 id="playerTitle"></h2>
+    <p id="playerMeta" class="note"></p>
+    <p id="playerDesc"></p>
+    <div class="btnrow">
+      <button class="btn" id="shareBtn" type="button">🔗 Share / link copy</button>
+    </div>
+    <h3>আরো video</h3>
+    <div id="relatedRow" class="rowscroll"></div>
+  </div>
+</div>
+
+<div id="loginModal" class="modal" hidden role="dialog" aria-modal="true" aria-label="Admin login">
+  <div class="modalbox">
+    <button class="closebtn" id="loginClose" type="button" aria-label="Close">✕</button>
+    <h2 id="loginTitle">Admin login</h2>
+    <p id="loginHint" class="note"></p>
+    <form id="loginForm">
+      <label>Admin ID
+        <input id="loginId" type="text" value="admin-213grw" autocomplete="username" required>
+      </label>
+      <label>Password
+        <input id="loginPass" type="password" autocomplete="current-password" required minlength="6">
+      </label>
+      <label id="loginPass2Wrap" hidden>Password আবার লিখুন
+        <input id="loginPass2" type="password" autocomplete="new-password" minlength="6">
+      </label>
+      <p id="loginMsg" class="msg" role="alert"></p>
+      <button class="btn primary big" id="loginSubmit" type="submit">Login</button>
+    </form>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
